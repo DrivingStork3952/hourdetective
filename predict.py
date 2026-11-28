@@ -30,7 +30,7 @@ DEFAULT_TEST_PATH = ROOT / "test.csv"
 DEFAULT_OUTPUT_PATH = ROOT / "predictions.csv"
 
 TARGET_COL = "hours_spent"
-LABEL_ONLY_COLS = ["hours_spent", "log_hours", "hours_bucket"]
+LABEL_ONLY_COLS = [TARGET_COL]
 ID_COL = ["project_id"]
 CAP = 140.7
 
@@ -68,9 +68,29 @@ LIVE_COLS = [
 ]
 MEDIA_COLS = ["num_image_files", "num_audio_files", "num_3d_model_files", "num_font_files"]
 
+BOOL_TOKENS = {"true": 1.0, "false": 0.0, "yes": 1.0, "no": 0.0,
+               "1": 1.0, "0": 0.0, "1.0": 1.0, "0.0": 0.0}
+
+
+def coerce_bool_like(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for c in out.columns:
+        if c in ID_COL:
+            continue
+        s = out[c]
+        if s.dtype == bool:
+            out[c] = s.astype(float)
+        elif s.dtype == object or str(s.dtype) in ("str", "string"):
+            vals = set(s.dropna().astype(str).str.strip().str.lower().unique())
+            if vals and vals <= set(BOOL_TOKENS):
+                out[c] = s.astype(object).map(
+                    lambda v: np.nan if pd.isna(v) else BOOL_TOKENS[str(v).strip().lower()]
+                ).astype(float)
+    return out
+
 
 def engineer_features(data: pd.DataFrame, excluded_cols: set) -> pd.DataFrame:
-    out = data.copy()
+    out = coerce_bool_like(data)
     raw_cols = [c for c in out.columns if c not in excluded_cols and c not in ID_COL]
 
     out["na_count_row"] = out[raw_cols].isna().sum(axis=1)
@@ -164,7 +184,10 @@ def build_matrices(train_df: pd.DataFrame, test_df: pd.DataFrame):
     miss = miss.loc[:, miss.iloc[:n].std() > 0].add_suffix("_isna")
     ridge = pd.concat([logn.fillna(med).fillna(0), miss], axis=1)
     if cat_cols:
-        ridge = pd.concat([ridge, pd.get_dummies(full[cat_cols].fillna("MISSING").astype(str), dtype=float)], axis=1)
+        ridge = pd.concat(
+            [ridge, pd.get_dummies(full[cat_cols].fillna("MISSING").astype(str), dtype=float)],
+            axis=1,
+        )
     mu, sd = ridge.iloc[:n].mean(), ridge.iloc[:n].std().replace(0, 1)
     ridge = ((ridge - mu) / sd).to_numpy()
 
@@ -249,14 +272,14 @@ def rmsle_from_log(pred_log, y_log):
 
 
 def predict_from_dataframes(train_df, test_df, n_seeds=3, n_splits=5):
+    # drop any train-only label columns automatically (anything not in test, except the target)
+    extra = [c for c in train_df.columns if c not in test_df.columns and c != TARGET_COL]
+    train_df = train_df.drop(columns=extra)
+
     M = build_matrices(train_df, test_df)
     y = train_df[TARGET_COL].clip(lower=0, upper=CAP).to_numpy()
     y_log = np.log1p(y)
-
-    if "hours_bucket" in train_df.columns and train_df["hours_bucket"].notna().all():
-        strat = train_df["hours_bucket"].astype(str).to_numpy()
-    else:
-        strat = pd.qcut(y_log, q=10, labels=False, duplicates="drop").astype(str)
+    strat = pd.qcut(y_log, q=10, labels=False, duplicates="drop").astype(str)
 
     n, nt = M["n"], len(test_df)
     names = list(make_models(M, 0).keys())
@@ -286,11 +309,14 @@ def predict_from_dataframes(train_df, test_df, n_seeds=3, n_splits=5):
 
 
 def fallback_predict(test_df):
-    feats = engineer_features(test_df.drop(columns=LABEL_ONLY_COLS, errors="ignore"), set(LABEL_ONLY_COLS))
+    feats = engineer_features(test_df.drop(columns=LABEL_ONLY_COLS, errors="ignore"),
+                              set(LABEL_ONLY_COLS))
     score = np.full(len(feats), 2.2)
 
     def col(c):
-        return pd.to_numeric(feats[c], errors="coerce").fillna(0).clip(lower=0) if c in feats.columns else 0
+        if c in feats.columns:
+            return pd.to_numeric(feats[c], errors="coerce").fillna(0).clip(lower=0)
+        return 0
 
     score += 0.25 * np.log1p(col("lines_of_code")) + 0.20 * np.log1p(col("num_commits"))
     score += 0.15 * np.log1p(col("active_commit_days"))
@@ -319,7 +345,7 @@ def main():
 
     pd.DataFrame({
         "project_id": test_df["project_id"] if "project_id" in test_df.columns else np.arange(len(test_df)),
-        "predicted_hours": preds,
+        TARGET_COL: preds,
     }).to_csv(args.output, index=False)
     print(f"Wrote {len(preds)} predictions to {args.output}")
 
