@@ -377,7 +377,7 @@ def fallback_predict(test_df: pd.DataFrame) -> np.ndarray:
         engineer_features(clean_test, set(LABEL_ONLY_COLS))
     )
 
-    score = np.full(len(feats), 2.2, dtype=float)  # ~8.0 hours baseline in log1p space
+    score = np.full(len(feats), 2.2, dtype=float)
 
     if "lines_of_code" in feats.columns:
         loc = pd.to_numeric(feats["lines_of_code"], errors="coerce").fillna(0).clip(lower=0)
@@ -419,7 +419,7 @@ def main():
 
     out_df = pd.DataFrame({
         "project_id": test_df["project_id"] if "project_id" in test_df.columns else np.arange(len(test_df)),
-        "predicted_hours": preds,
+        "hours_spent": preds,
     })
     out_df.to_csv(args.output, index=False)
     print(f"Wrote {len(out_df)} predictions to {args.output}")
