@@ -28,7 +28,9 @@ except ImportError:
 warnings.filterwarnings("ignore")
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_TRAIN_PATH = ROOT.parent / "data" / "train.csv"
+DEFAULT_TRAIN_PATH = ROOT / "data" / "train.csv"
+DEFAULT_TEST_PATH = ROOT / "test.csv"
+DEFAULT_OUTPUT_PATH = ROOT / "predictions.csv"
 
 TARGET_COL = "hours_spent"
 LABEL_ONLY_COLS = ["hours_spent", "log_hours", "hours_bucket"]
@@ -38,9 +40,9 @@ AUTHOR_PRIOR_MAP = {"0": 0.0, "1-2": 1.5, "3-5": 4.0, "6+": 7.0}
 AUTHOR_AGE_MAP = {"<1": 0.5, "1-2": 1.5, "3-5": 4.0, "6+": 7.0}
 
 
-def engineer_features(data: pd.DataFrame) -> pd.DataFrame:
+def engineer_features(data: pd.DataFrame, excluded_cols: set[str]) -> pd.DataFrame:
     out = data.copy()
-    raw_cols = [c for c in out.columns if c not in LABEL_ONLY_COLS + ID_COL]
+    raw_cols = [c for c in out.columns if c not in excluded_cols and c not in ID_COL]
 
     out["na_count_row"] = out[raw_cols].isna().sum(axis=1)
     out["na_rate_row"] = out["na_count_row"] / max(len(raw_cols), 1)
@@ -145,7 +147,7 @@ def engineer_features(data: pd.DataFrame) -> pd.DataFrame:
     if "forks" in out.columns:
         out["forks_capped"] = (out["forks"].fillna(0) >= 50).astype(int)
     if "num_internal_pages" in out.columns:
-        out["pages_capped"] = (out["stars"].fillna(0) >= 50).astype(int)
+        out["pages_capped"] = (out["num_internal_pages"].fillna(0) >= 20).astype(int)
 
     return out
 
@@ -169,16 +171,22 @@ def add_author_and_zero_loc_features(data: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def build_features(df: pd.DataFrame) -> pd.DataFrame:
-    feat = add_author_and_zero_loc_features(engineer_features(df))
-    return feat.drop(
-        columns=[c for c in LABEL_ONLY_COLS + ID_COL if c in feat.columns]
-    ).copy()
+def build_features(df: pd.DataFrame, excluded_cols: set[str]) -> pd.DataFrame:
+    feat = add_author_and_zero_loc_features(engineer_features(df, excluded_cols))
+    drop_cols = [c for c in LABEL_ONLY_COLS + ID_COL if c in feat.columns]
+    return feat.drop(columns=drop_cols).copy()
 
 
 def predict_from_dataframes(train_df: pd.DataFrame, test_df: pd.DataFrame) -> np.ndarray:
-    X_train = build_features(train_df)
-    X_test = build_features(test_df)
+    clean_train = train_df.drop(columns=["log_hours", "hours_bucket"], errors="ignore")
+    clean_test = test_df.drop(columns=["log_hours", "hours_bucket", TARGET_COL], errors="ignore")
+
+    shared_excluded = set(LABEL_ONLY_COLS) | set(
+        c for c in clean_train.columns if c not in clean_test.columns and c not in ID_COL
+    )
+
+    X_train = build_features(clean_train, shared_excluded)
+    X_test = build_features(clean_test, shared_excluded)
 
     for col in X_train.columns:
         if col not in X_test.columns:
@@ -363,15 +371,14 @@ def predict_from_dataframes(train_df: pd.DataFrame, test_df: pd.DataFrame) -> np
 def main():
     parser = argparse.ArgumentParser(description="Generate hour predictions.")
     parser.add_argument("--train", type=Path, default=DEFAULT_TRAIN_PATH)
-    parser.add_argument("--input", type=Path, default=DEFAULT_TRAIN_PATH)
-    parser.add_argument("--output", type=Path, default=ROOT / "predictions.csv")
+    parser.add_argument("--input", type=Path, default=DEFAULT_TEST_PATH)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
     args = parser.parse_args()
 
     train_df = pd.read_csv(args.train)
-    test_df = pd.read_csv(args.input).drop(
-        columns=[c for c in LABEL_ONLY_COLS if c in pd.read_csv(args.input, nrows=1).columns],
-        errors="ignore",
-    )
+    test_path = args.input if args.input.exists() else DEFAULT_TEST_PATH
+    test_df = pd.read_csv(test_path)
+
     preds = predict_from_dataframes(train_df, test_df)
 
     out_df = pd.DataFrame({
