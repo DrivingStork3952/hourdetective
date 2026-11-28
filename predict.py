@@ -1,17 +1,14 @@
 import argparse
-from pathlib import Path
 import warnings
+from pathlib import Path
 
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
+from scipy.optimize import nnls
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import StratifiedKFold
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
 try:
     from catboost import CatBoostRegressor
@@ -28,117 +25,82 @@ except ImportError:
 warnings.filterwarnings("ignore")
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_TRAIN_PATH = ROOT / "data" / "train.csv"
+TRAIN_CANDIDATES = [ROOT / "data" / "train.csv", ROOT / "train.csv"]
 DEFAULT_TEST_PATH = ROOT / "test.csv"
 DEFAULT_OUTPUT_PATH = ROOT / "predictions.csv"
 
 TARGET_COL = "hours_spent"
 LABEL_ONLY_COLS = ["hours_spent", "log_hours", "hours_bucket"]
 ID_COL = ["project_id"]
+CAP = 140.7
 
 AUTHOR_PRIOR_MAP = {"0": 0.0, "1-2": 1.5, "3-5": 4.0, "6+": 7.0}
 AUTHOR_AGE_MAP = {"<1": 0.5, "1-2": 1.5, "3-5": 4.0, "6+": 7.0}
 
+# (new_name, numerator, denominator) -> num / (den.fillna(0) + 1)
+RATIOS = [
+    ("lines_added_per_commit", "lines_added_total", "num_commits"),
+    ("del_to_add_ratio", "lines_deleted_total", "lines_added_total"),
+    ("active_day_ratio", "active_commit_days", "project_span_days"),
+    ("commits_per_active_day", "num_commits", "active_commit_days"),
+    ("max_commit_share", "max_lines_in_one_commit", "lines_added_total"),
+    ("loc_per_file_calc", "lines_of_code", "num_source_files"),
+    ("loc_to_added_ratio", "lines_of_code", "lines_added_total"),
+    ("lines_per_active_day", "lines_added_total", "active_commit_days"),
+    ("commits_per_span_day", "num_commits", "project_span_days"),
+    ("readme_words_per_heading", "readme_word_count", "readme_num_headings"),
+    ("files_per_dir", "num_source_files", "num_directories"),
+    ("test_file_ratio", "num_test_files", "num_source_files"),
+    ("deps_per_file", "num_dependencies", "num_source_files"),
+    ("loc_per_commit", "lines_of_code", "num_commits"),
+    ("loc_per_active_day", "lines_of_code", "active_commit_days"),
+]
 
-def engineer_features(data: pd.DataFrame, excluded_cols: set[str]) -> pd.DataFrame:
+GIT_COLS = [
+    "num_commits", "active_commit_days", "project_span_days", "lines_added_total",
+    "lines_deleted_total", "churn_ratio", "median_lines_per_commit",
+    "max_lines_in_one_commit", "pct_code_in_first_commit", "num_commit_authors",
+    "avg_commit_msg_length", "pct_generic_commit_msgs", "num_branches", "num_merge_commits",
+]
+LIVE_COLS = [
+    "is_mobile_responsive", "num_js_files_loaded", "num_internal_pages",
+    "page_weight_kb", "load_time_ms",
+]
+MEDIA_COLS = ["num_image_files", "num_audio_files", "num_3d_model_files", "num_font_files"]
+
+
+def engineer_features(data: pd.DataFrame, excluded_cols: set) -> pd.DataFrame:
     out = data.copy()
     raw_cols = [c for c in out.columns if c not in excluded_cols and c not in ID_COL]
 
     out["na_count_row"] = out[raw_cols].isna().sum(axis=1)
     out["na_rate_row"] = out["na_count_row"] / max(len(raw_cols), 1)
 
-    git_cols = [
-        c
-        for c in [
-            "num_commits",
-            "active_commit_days",
-            "project_span_days",
-            "lines_added_total",
-            "lines_deleted_total",
-            "churn_ratio",
-            "median_lines_per_commit",
-            "max_lines_in_one_commit",
-            "pct_code_in_first_commit",
-            "num_commit_authors",
-            "avg_commit_msg_length",
-            "pct_generic_commit_msgs",
-            "num_branches",
-            "num_merge_commits",
-        ]
-        if c in out.columns
-    ]
-    if git_cols:
-        out["git_na_count"] = out[git_cols].isna().sum(axis=1)
+    g = [c for c in GIT_COLS if c in out.columns]
+    if g:
+        out["git_na_count"] = out[g].isna().sum(axis=1)
+    l = [c for c in LIVE_COLS if c in out.columns]
+    if l:
+        out["live_site_na_count"] = out[l].isna().sum(axis=1)
 
-    live_cols = [
-        c
-        for c in [
-            "is_mobile_responsive",
-            "num_js_files_loaded",
-            "num_internal_pages",
-            "page_weight_kb",
-            "load_time_ms",
-        ]
-        if c in out.columns
-    ]
-    if live_cols:
-        out["live_site_na_count"] = out[live_cols].isna().sum(axis=1)
+    for name, num, den in RATIOS:
+        if num in out.columns and den in out.columns:
+            out[name] = out[num] / (out[den].fillna(0) + 1.0)
 
-    if {"lines_added_total", "num_commits"}.issubset(out.columns):
-        out["lines_added_per_commit"] = out["lines_added_total"] / (
-            out["num_commits"].fillna(0) + 1.0
-        )
-    if {"lines_deleted_total", "lines_added_total"}.issubset(out.columns):
-        out["del_to_add_ratio"] = out["lines_deleted_total"] / (
-            out["lines_added_total"].fillna(0) + 1.0
-        )
-    if {"active_commit_days", "project_span_days"}.issubset(out.columns):
-        out["active_day_ratio"] = out["active_commit_days"] / (
-            out["project_span_days"].fillna(0) + 1.0
-        )
-    if {"num_commits", "active_commit_days"}.issubset(out.columns):
-        out["commits_per_active_day"] = out["num_commits"] / (
-            out["active_commit_days"].fillna(0) + 1.0
-        )
-    if {"max_lines_in_one_commit", "lines_added_total"}.issubset(out.columns):
-        out["max_commit_share"] = out["max_lines_in_one_commit"] / (
-            out["lines_added_total"].fillna(0) + 1.0
-        )
-    if {"lines_of_code", "num_source_files"}.issubset(out.columns):
-        out["loc_per_file_calc"] = out["lines_of_code"] / (
-            out["num_source_files"].fillna(0) + 1.0
-        )
-    if {"lines_of_code", "lines_added_total"}.issubset(out.columns):
-        out["loc_to_added_ratio"] = out["lines_of_code"] / (
-            out["lines_added_total"].fillna(0) + 1.0
-        )
-
-    media_cols = [
-        c
-        for c in [
-            "num_image_files",
-            "num_audio_files",
-            "num_3d_model_files",
-            "num_font_files",
-        ]
-        if c in out.columns
-    ]
-    if media_cols:
-        total_media = out[media_cols].fillna(0).sum(axis=1)
+    m = [c for c in MEDIA_COLS if c in out.columns]
+    if m:
+        total_media = out[m].fillna(0).sum(axis=1)
         out["total_media_files"] = total_media
         if "asset_size_mb" in out.columns:
             out["mb_per_media_file"] = out["asset_size_mb"] / (total_media + 1.0)
 
     if {"pct_code_in_first_commit", "pct_generic_commit_msgs"}.issubset(out.columns):
         out["dump_x_generic_msgs"] = (
-            out["pct_code_in_first_commit"].fillna(0)
-            * out["pct_generic_commit_msgs"].fillna(0)
+            out["pct_code_in_first_commit"].fillna(0) * out["pct_generic_commit_msgs"].fillna(0)
         )
-
     if {"url_is_live", "page_weight_kb", "num_js_files_loaded"}.issubset(out.columns):
         out["live_js_density"] = (
-            out["url_is_live"].fillna(0)
-            * out["num_js_files_loaded"].fillna(0)
+            out["url_is_live"].fillna(0) * out["num_js_files_loaded"].fillna(0)
             / (out["page_weight_kb"].fillna(0) + 1.0)
         )
 
@@ -149,280 +111,217 @@ def engineer_features(data: pd.DataFrame, excluded_cols: set[str]) -> pd.DataFra
     if "num_internal_pages" in out.columns:
         out["pages_capped"] = (out["num_internal_pages"].fillna(0) >= 20).astype(int)
 
-    return out
-
-
-def add_author_and_zero_loc_features(data: pd.DataFrame) -> pd.DataFrame:
-    out = data.copy()
-
     if "author_prior_projects" in out.columns:
         out["author_prior_projects_num"] = (
             out["author_prior_projects"].astype(str).str.strip().map(AUTHOR_PRIOR_MAP)
         )
-
     if "author_account_age_years" in out.columns:
         out["author_account_age_num"] = (
             out["author_account_age_years"].astype(str).str.strip().map(AUTHOR_AGE_MAP)
         )
-
     if "lines_of_code" in out.columns:
         out["zero_loc_flag"] = (out["lines_of_code"].fillna(0) == 0).astype(int)
 
     return out
 
 
-def build_features(df: pd.DataFrame, excluded_cols: set[str]) -> pd.DataFrame:
-    feat = add_author_and_zero_loc_features(engineer_features(df, excluded_cols))
+def build_features(df: pd.DataFrame, excluded_cols: set) -> pd.DataFrame:
+    feat = engineer_features(df, excluded_cols)
     drop_cols = [c for c in LABEL_ONLY_COLS + ID_COL if c in feat.columns]
     return feat.drop(columns=drop_cols).copy()
 
 
-def predict_from_dataframes(train_df: pd.DataFrame, test_df: pd.DataFrame) -> np.ndarray:
-    clean_train = train_df.drop(columns=["log_hours", "hours_bucket"], errors="ignore")
-    clean_test = test_df.drop(columns=["log_hours", "hours_bucket", TARGET_COL], errors="ignore")
+def build_matrices(train_df: pd.DataFrame, test_df: pd.DataFrame):
+    excluded = set(LABEL_ONLY_COLS)
+    Xtr = build_features(train_df, excluded)
+    Xte = build_features(test_df.drop(columns=LABEL_ONLY_COLS, errors="ignore"), excluded)
+    for c in Xtr.columns:
+        if c not in Xte.columns:
+            Xte[c] = np.nan
+    Xte = Xte[Xtr.columns]
+    n = len(Xtr)
 
-    shared_excluded = set(LABEL_ONLY_COLS) | set(
-        c for c in clean_train.columns if c not in clean_test.columns and c not in ID_COL
-    )
+    full = pd.concat([Xtr, Xte], ignore_index=True)
+    cat_cols = full.select_dtypes(include=["object", "category", "bool", "string"]).columns.tolist()
+    num_cols = [c for c in full.columns if c not in cat_cols]
 
-    X_train = build_features(clean_train, shared_excluded)
-    X_test = build_features(clean_test, shared_excluded)
+    num = full[num_cols].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
-    for col in X_train.columns:
-        if col not in X_test.columns:
-            X_test[col] = np.nan
-    X_test = X_test[X_train.columns].copy()
+    tree = num.copy()
+    cat_df = num.copy()
+    ord_df = num.copy()
+    for c in cat_cols:
+        s = full[c].fillna("MISSING").astype(str)
+        tree[c] = s.astype("category")          # joint categories for train+test
+        cat_df[c] = s
+        ord_df[c] = s.astype("category").cat.codes.astype(float)
+    cat_mask = [c in cat_cols for c in ord_df.columns]
 
-    y = train_df[TARGET_COL].clip(lower=0, upper=140.7).to_numpy()
+    # ridge matrix: signed log, median impute (train stats), missing flags, dummies, standardize
+    logn = np.sign(num) * np.log1p(np.abs(num))
+    med = logn.iloc[:n].median()
+    miss = num.isna().astype(float)
+    miss = miss.loc[:, miss.iloc[:n].std() > 0].add_suffix("_isna")
+    ridge = pd.concat([logn.fillna(med).fillna(0), miss], axis=1)
+    if cat_cols:
+        ridge = pd.concat([ridge, pd.get_dummies(full[cat_cols].fillna("MISSING").astype(str), dtype=float)], axis=1)
+    mu, sd = ridge.iloc[:n].mean(), ridge.iloc[:n].std().replace(0, 1)
+    ridge = ((ridge - mu) / sd).to_numpy()
+
+    return {
+        "n": n, "cat_cols": cat_cols, "cat_mask": cat_mask,
+        "tree": tree, "cat": cat_df, "ord": ord_df, "ridge": ridge,
+    }
+
+
+def make_models(M, seed):
+    n = M["n"]
+    cat_cols = M["cat_cols"]
+
+    def split(key, tr, va):
+        X = M[key]
+        if isinstance(X, pd.DataFrame):
+            return X.iloc[:n].iloc[tr], X.iloc[:n].iloc[va], X.iloc[n:]
+        return X[:n][tr], X[:n][va], X[n:]
+
+    def fit_lgb(params):
+        def f(tr, va, y):
+            Xt, Xv, Xe = split("tree", tr, va)
+            m = lgb.LGBMRegressor(n_estimators=3000, subsample_freq=1, verbose=-1,
+                                  random_state=seed, n_jobs=-1, **params)
+            m.fit(Xt, y[tr], eval_set=[(Xv, y[va])],
+                  callbacks=[lgb.early_stopping(80, verbose=False)])
+            return m.predict(Xv), m.predict(Xe)
+        return f
+
+    def fit_hgb(tr, va, y):
+        Xt, Xv, Xe = split("ord", tr, va)
+        m = HistGradientBoostingRegressor(
+            max_iter=1500, learning_rate=0.03, max_leaf_nodes=15, min_samples_leaf=25,
+            l2_regularization=5.0, early_stopping=True, validation_fraction=0.15,
+            n_iter_no_change=40, random_state=seed,
+            categorical_features=M["cat_mask"] if any(M["cat_mask"]) else None)
+        m.fit(Xt, y[tr])
+        return m.predict(Xv), m.predict(Xe)
+
+    def fit_ridge(tr, va, y):
+        Xt, Xv, Xe = split("ridge", tr, va)
+        m = Ridge(alpha=50.0).fit(Xt, y[tr])
+        return m.predict(Xv), m.predict(Xe)
+
+    models = {
+        "lgb": fit_lgb(dict(learning_rate=0.02, num_leaves=31, min_child_samples=25,
+                            subsample=0.8, colsample_bytree=0.7, reg_alpha=1.0, reg_lambda=5.0)),
+        "lgb_small": fit_lgb(dict(learning_rate=0.02, num_leaves=7, min_child_samples=40,
+                                  subsample=0.7, colsample_bytree=0.5, reg_alpha=2.0, reg_lambda=10.0)),
+        "hgb": fit_hgb,
+        "ridge": fit_ridge,
+    }
+
+    if HAS_CAT:
+        def fit_cat(tr, va, y):
+            Xt, Xv, Xe = split("cat", tr, va)
+            m = CatBoostRegressor(iterations=2000, learning_rate=0.04, depth=6, l2_leaf_reg=5.0,
+                                  random_seed=seed, verbose=0, thread_count=-1)
+            m.fit(Xt, y[tr], cat_features=cat_cols, eval_set=(Xv, y[va]),
+                  early_stopping_rounds=80, verbose=False)
+            return m.predict(Xv), m.predict(Xe)
+        models["cat"] = fit_cat
+
+    if HAS_XGB:
+        def fit_xgb(tr, va, y):
+            Xt, Xv, Xe = split("tree", tr, va)
+            m = xgb.XGBRegressor(
+                n_estimators=3000, learning_rate=0.02, max_depth=4, min_child_weight=15,
+                subsample=0.8, colsample_bytree=0.7, reg_alpha=1.0, reg_lambda=5.0,
+                enable_categorical=True, early_stopping_rounds=80, random_state=seed,
+                n_jobs=-1, tree_method="hist")
+            m.fit(Xt, y[tr], eval_set=[(Xv, y[va])], verbose=False)
+            return m.predict(Xv), m.predict(Xe)
+        models["xgb"] = fit_xgb
+
+    return models
+
+
+def rmsle_from_log(pred_log, y_log):
+    p = np.log1p(np.clip(np.expm1(pred_log), 0, CAP))
+    return float(np.sqrt(np.mean((p - y_log) ** 2)))
+
+
+def predict_from_dataframes(train_df, test_df, n_seeds=3, n_splits=5):
+    M = build_matrices(train_df, test_df)
+    y = train_df[TARGET_COL].clip(lower=0, upper=CAP).to_numpy()
     y_log = np.log1p(y)
 
     if "hours_bucket" in train_df.columns and train_df["hours_bucket"].notna().all():
-        strat_key = train_df["hours_bucket"].astype(str)
+        strat = train_df["hours_bucket"].astype(str).to_numpy()
     else:
-        strat_key = pd.qcut(y_log, q=10, labels=False, duplicates="drop").astype(str)
+        strat = pd.qcut(y_log, q=10, labels=False, duplicates="drop").astype(str)
 
-    cat_cols = X_train.select_dtypes(
-        include=["object", "category", "bool", "string"]
-    ).columns.tolist()
-    num_cols = [c for c in X_train.columns if c not in cat_cols]
+    n, nt = M["n"], len(test_df)
+    names = list(make_models(M, 0).keys())
+    oof = {m: np.zeros(n) for m in names}
+    te = {m: np.zeros(nt) for m in names}
 
-    X_tr_num = X_train.copy()
-    X_te_num = X_test.copy()
-    X_tr_num[num_cols] = X_tr_num[num_cols].replace([np.inf, -np.inf], np.nan)
-    X_te_num[num_cols] = X_te_num[num_cols].replace([np.inf, -np.inf], np.nan)
+    for s in range(n_seeds):
+        seed = 42 + 1000 * s
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        for tr, va in skf.split(np.zeros(n), strat):
+            for name, fn in make_models(M, seed).items():
+                pv, pt = fn(tr, va, y_log)
+                oof[name][va] += pv / n_seeds
+                te[name] += pt / (n_splits * n_seeds)
 
-    X_tr_tree = X_tr_num.copy()
-    X_te_tree = X_te_num.copy()
-    for c in cat_cols:
-        X_tr_tree[c] = X_tr_tree[c].fillna("MISSING").astype(str).astype("category")
-        X_te_tree[c] = X_te_tree[c].fillna("MISSING").astype(str).astype("category")
+    for m in names:
+        print(f"OOF RMSLE {m:10s}: {rmsle_from_log(oof[m], y_log):.4f}")
 
-    X_tr_cat = X_tr_num.copy()
-    X_te_cat = X_te_num.copy()
-    for c in cat_cols:
-        X_tr_cat[c] = X_tr_cat[c].fillna("MISSING").astype(str)
-        X_te_cat[c] = X_te_cat[c].fillna("MISSING").astype(str)
+    A = np.column_stack([oof[m] for m in names])
+    w, _ = nnls(A, y_log)
+    w = w / w.sum()
+    print("blend weights:", {m: round(float(x), 3) for m, x in zip(names, w)})
+    print(f"OOF RMSLE BLEND     : {rmsle_from_log(A @ w, y_log):.4f}")
 
-    active_num_cols = [c for c in num_cols if c in X_tr_num.columns]
-    active_cat_cols = [c for c in cat_cols if c in X_tr_cat.columns]
-
-    model_names = ["lgb", "hgb", "ridge"] + (["cat"] if HAS_CAT else []) + (["xgb"] if HAS_XGB else [])
-    test_log = {m: np.zeros(len(X_test), dtype=float) for m in model_names}
-
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    for fold, (tr_idx, va_idx) in enumerate(skf.split(X_train, strat_key)):
-        hgb_transformers = [("num", "passthrough", active_num_cols)]
-        if active_cat_cols:
-            hgb_transformers.append((
-                "cat",
-                OrdinalEncoder(
-                    handle_unknown="use_encoded_value",
-                    unknown_value=-1,
-                    encoded_missing_value=-2,
-                ),
-                active_cat_cols,
-            ))
-        hgb_preproc = ColumnTransformer(
-            transformers=hgb_transformers,
-            remainder="drop",
-        )
-
-        ridge_transformers = [(
-            "num",
-            Pipeline([
-                ("imp", SimpleImputer(strategy="median")),
-                ("sc", StandardScaler()),
-            ]),
-            active_num_cols,
-        )]
-        if active_cat_cols:
-            ridge_transformers.append((
-                "cat",
-                Pipeline([
-                    ("imp", SimpleImputer(strategy="most_frequent")),
-                    ("ohe", OneHotEncoder(handle_unknown="ignore")),
-                ]),
-                active_cat_cols,
-            ))
-        ridge_preproc = ColumnTransformer(
-            transformers=ridge_transformers,
-            remainder="drop",
-        )
-
-        hgb_kwargs = dict(
-            max_iter=1500,
-            learning_rate=0.03,
-            max_leaf_nodes=31,
-            min_samples_leaf=25,
-            l2_regularization=5.0,
-            early_stopping=True,
-            validation_fraction=0.15,
-            n_iter_no_change=40,
-            random_state=42 + fold,
-        )
-        if active_cat_cols:
-            hgb_kwargs["categorical_features"] = list(
-                range(len(active_num_cols), len(active_num_cols) + len(active_cat_cols))
-            )
-
-        m_lgb = lgb.LGBMRegressor(
-            n_estimators=2500,
-            learning_rate=0.025,
-            num_leaves=31,
-            min_child_samples=25,
-            subsample=0.8,
-            subsample_freq=1,
-            colsample_bytree=0.8,
-            reg_alpha=1.0,
-            reg_lambda=5.0,
-            random_state=42 + fold,
-            verbose=-1,
-        )
-        m_lgb.fit(
-            X_tr_tree.iloc[tr_idx],
-            y_log[tr_idx],
-            eval_set=[(X_tr_tree.iloc[va_idx], y_log[va_idx])],
-            callbacks=[lgb.early_stopping(50, verbose=False)],
-        )
-        test_log["lgb"] += m_lgb.predict(X_te_tree) / skf.n_splits
-
-        m_hgb = Pipeline([
-            ("preproc", hgb_preproc),
-            ("hgb", HistGradientBoostingRegressor(**hgb_kwargs)),
-        ])
-        m_hgb.fit(X_tr_cat.iloc[tr_idx], y_log[tr_idx])
-        test_log["hgb"] += m_hgb.predict(X_te_cat) / skf.n_splits
-
-        m_ridge = Pipeline([("preproc", ridge_preproc), ("ridge", Ridge(alpha=15.0))])
-        m_ridge.fit(X_tr_num.iloc[tr_idx], y_log[tr_idx])
-        test_log["ridge"] += m_ridge.predict(X_te_num) / skf.n_splits
-
-        if HAS_CAT:
-            m_cat = CatBoostRegressor(
-                iterations=2500,
-                learning_rate=0.03,
-                depth=6,
-                l2_leaf_reg=5.0,
-                random_seed=42 + fold,
-                verbose=0,
-            )
-            m_cat.fit(
-                X_tr_cat.iloc[tr_idx],
-                y_log[tr_idx],
-                cat_features=active_cat_cols,
-                eval_set=(X_tr_cat.iloc[va_idx], y_log[va_idx]),
-                early_stopping_rounds=60,
-                verbose=False,
-            )
-            test_log["cat"] += m_cat.predict(X_te_cat) / skf.n_splits
-
-        if HAS_XGB:
-            m_xgb = xgb.XGBRegressor(
-                n_estimators=2500,
-                learning_rate=0.025,
-                max_depth=5,
-                min_child_weight=15,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                reg_alpha=1.0,
-                reg_lambda=5.0,
-                enable_categorical=True,
-                early_stopping_rounds=50,
-                random_state=42 + fold,
-                n_jobs=-1,
-            )
-            m_xgb.fit(
-                X_tr_tree.iloc[tr_idx],
-                y_log[tr_idx],
-                eval_set=[(X_tr_tree.iloc[va_idx], y_log[va_idx])],
-                verbose=False,
-            )
-            test_log["xgb"] += m_xgb.predict(X_te_tree) / skf.n_splits
-
-    raw_weights = {"lgb": 0.358, "hgb": 0.08, "ridge": 0.054, "cat": 0.136, "xgb": 0.373}
-    active_weights = {k: v for k, v in raw_weights.items() if k in test_log}
-    total_w = sum(active_weights.values())
-    weights = {k: v / total_w for k, v in active_weights.items()}
-
-    blend_log = sum(weights[m] * test_log[m] for m in model_names)
-    return np.clip(np.expm1(blend_log), 0.0, 140.7)
+    blend_te = np.column_stack([te[m] for m in names]) @ w
+    return np.clip(np.expm1(blend_te), 0.0, CAP)
 
 
-def fallback_predict(test_df: pd.DataFrame) -> np.ndarray:
-    """Deterministic fallback when train.csv is unavailable in the runner."""
-    clean_test = test_df.drop(
-        columns=["log_hours", "hours_bucket", TARGET_COL], errors="ignore"
-    )
-    feats = add_author_and_zero_loc_features(
-        engineer_features(clean_test, set(LABEL_ONLY_COLS))
-    )
+def fallback_predict(test_df):
+    feats = engineer_features(test_df.drop(columns=LABEL_ONLY_COLS, errors="ignore"), set(LABEL_ONLY_COLS))
+    score = np.full(len(feats), 2.2)
 
-    score = np.full(len(feats), 2.2, dtype=float)
+    def col(c):
+        return pd.to_numeric(feats[c], errors="coerce").fillna(0).clip(lower=0) if c in feats.columns else 0
 
-    if "lines_of_code" in feats.columns:
-        loc = pd.to_numeric(feats["lines_of_code"], errors="coerce").fillna(0).clip(lower=0)
-        score += 0.25 * np.log1p(loc)
-
-    if "num_commits" in feats.columns:
-        commits = pd.to_numeric(feats["num_commits"], errors="coerce").fillna(0).clip(lower=0)
-        score += 0.20 * np.log1p(commits)
-
-    if "active_commit_days" in feats.columns:
-        days = pd.to_numeric(feats["active_commit_days"], errors="coerce").fillna(0).clip(lower=0)
-        score += 0.15 * np.log1p(days)
-
+    score += 0.25 * np.log1p(col("lines_of_code")) + 0.20 * np.log1p(col("num_commits"))
+    score += 0.15 * np.log1p(col("active_commit_days"))
     if "zero_loc_flag" in feats.columns:
-        zero_loc = pd.to_numeric(feats["zero_loc_flag"], errors="coerce").fillna(0)
-        score -= 0.30 * zero_loc
-
-    preds = np.expm1(score)
-    preds = np.nan_to_num(preds, nan=8.0, posinf=140.7, neginf=0.0)
-    return np.clip(preds, 0.0, 140.7)
+        score -= 0.30 * feats["zero_loc_flag"].to_numpy()
+    preds = np.nan_to_num(np.expm1(score), nan=8.0, posinf=CAP, neginf=0.0)
+    return np.clip(preds, 0.0, CAP)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate hour predictions.")
-    parser.add_argument("--train", type=Path, default=DEFAULT_TRAIN_PATH)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--train", type=Path, default=None)
     parser.add_argument("--input", type=Path, default=DEFAULT_TEST_PATH)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
+    parser.add_argument("--seeds", type=int, default=3)
     args = parser.parse_args()
 
-    test_path = args.input if args.input.exists() else DEFAULT_TEST_PATH
-    test_df = pd.read_csv(test_path)
+    train_path = args.train or next((p for p in TRAIN_CANDIDATES if p.exists()), None)
+    test_df = pd.read_csv(args.input if args.input.exists() else DEFAULT_TEST_PATH)
 
-    if args.train.exists():
-        train_df = pd.read_csv(args.train)
-        preds = predict_from_dataframes(train_df, test_df)
+    if train_path is not None and Path(train_path).exists():
+        preds = predict_from_dataframes(pd.read_csv(train_path), test_df, n_seeds=args.seeds)
     else:
-        print(f"Training file not found at {args.train}; using fallback predictions.")
+        print("Training file not found; using fallback predictions.")
         preds = fallback_predict(test_df)
 
-    out_df = pd.DataFrame({
+    pd.DataFrame({
         "project_id": test_df["project_id"] if "project_id" in test_df.columns else np.arange(len(test_df)),
-        "hours_spent": preds,
-    })
-    out_df.to_csv(args.output, index=False)
-    print(f"Wrote {len(out_df)} predictions to {args.output}")
+        "predicted_hours": preds,
+    }).to_csv(args.output, index=False)
+    print(f"Wrote {len(preds)} predictions to {args.output}")
 
 
 if __name__ == "__main__":
