@@ -368,6 +368,38 @@ def predict_from_dataframes(train_df: pd.DataFrame, test_df: pd.DataFrame) -> np
     return np.clip(np.expm1(blend_log), 0.0, 140.7)
 
 
+def fallback_predict(test_df: pd.DataFrame) -> np.ndarray:
+    """Deterministic fallback when train.csv is unavailable in the runner."""
+    clean_test = test_df.drop(
+        columns=["log_hours", "hours_bucket", TARGET_COL], errors="ignore"
+    )
+    feats = add_author_and_zero_loc_features(
+        engineer_features(clean_test, set(LABEL_ONLY_COLS))
+    )
+
+    score = np.full(len(feats), 2.2, dtype=float)  # ~8.0 hours baseline in log1p space
+
+    if "lines_of_code" in feats.columns:
+        loc = pd.to_numeric(feats["lines_of_code"], errors="coerce").fillna(0).clip(lower=0)
+        score += 0.25 * np.log1p(loc)
+
+    if "num_commits" in feats.columns:
+        commits = pd.to_numeric(feats["num_commits"], errors="coerce").fillna(0).clip(lower=0)
+        score += 0.20 * np.log1p(commits)
+
+    if "active_commit_days" in feats.columns:
+        days = pd.to_numeric(feats["active_commit_days"], errors="coerce").fillna(0).clip(lower=0)
+        score += 0.15 * np.log1p(days)
+
+    if "zero_loc_flag" in feats.columns:
+        zero_loc = pd.to_numeric(feats["zero_loc_flag"], errors="coerce").fillna(0)
+        score -= 0.30 * zero_loc
+
+    preds = np.expm1(score)
+    preds = np.nan_to_num(preds, nan=8.0, posinf=140.7, neginf=0.0)
+    return np.clip(preds, 0.0, 140.7)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate hour predictions.")
     parser.add_argument("--train", type=Path, default=DEFAULT_TRAIN_PATH)
@@ -375,11 +407,15 @@ def main():
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT_PATH)
     args = parser.parse_args()
 
-    train_df = pd.read_csv(args.train)
     test_path = args.input if args.input.exists() else DEFAULT_TEST_PATH
     test_df = pd.read_csv(test_path)
 
-    preds = predict_from_dataframes(train_df, test_df)
+    if args.train.exists():
+        train_df = pd.read_csv(args.train)
+        preds = predict_from_dataframes(train_df, test_df)
+    else:
+        print(f"Training file not found at {args.train}; using fallback predictions.")
+        preds = fallback_predict(test_df)
 
     out_df = pd.DataFrame({
         "project_id": test_df["project_id"] if "project_id" in test_df.columns else np.arange(len(test_df)),
